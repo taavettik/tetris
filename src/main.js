@@ -249,7 +249,12 @@
   // -------------------------------------------------------------- rendering
 
   const canvas = document.getElementById('screen');
-  const ctx = canvas.getContext('2d');
+  // desynchronized: ask the browser for a low-latency canvas that can skip
+  // part of the compositor (honoured on some platforms, ignored elsewhere).
+  // alpha: false lets it treat the canvas as opaque. Both draw functions
+  // paint the whole background, so nothing relies on transparency.
+  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+  let needsRender = true;
   let S = 1; // device pixels per NES pixel
   const spriteCache = new Map();
 
@@ -262,6 +267,7 @@
     canvas.style.height = (H * S) / dpr + 'px';
     ctx.imageSmoothingEnabled = false;
     spriteCache.clear();
+    needsRender = true;
   }
   addEventListener('resize', resize);
   resize();
@@ -484,21 +490,71 @@
 
   // ------------------------------------------------------------- main loop
 
+  // Two timing modes:
+  //  - locked: when the display refresh is (close to) a whole multiple of
+  //    60 Hz, run exactly one game frame every N refreshes. The game runs at
+  //    60 Hz instead of 60.0988 Hz (0.16% slower, imperceptible), but every
+  //    refresh gets the same number of game frames, so there are no doubled
+  //    or skipped frames and input is always handled on the very next frame.
+  //  - free: other refresh rates (75, 144 Hz...) fall back to a time
+  //    accumulator at the true NES rate.
+  // The refresh interval is measured from requestAnimationFrame timestamps.
+  const SAMPLES = 30;
+  const timing = { mode: 'free', refreshMs: 0, divisor: 1 };
+  const deltas = [];
   let acc = 0;
+  let vsyncs = 0;
   let last = performance.now();
 
+  function updateTiming(delta) {
+    if (delta <= 0 || delta > 50) return; // ignore hitches and stalls
+    deltas.push(delta);
+    if (deltas.length > SAMPLES) deltas.shift();
+    if (deltas.length < SAMPLES) return;
+    const sorted = deltas.slice().sort((a, b) => a - b);
+    const refreshMs = sorted[SAMPLES >> 1];
+    const ratio = 1000 / 60 / refreshMs;
+    const divisor = Math.round(ratio);
+    const locked = divisor >= 1 && Math.abs(ratio - divisor) < 0.05;
+    timing.refreshMs = refreshMs;
+    timing.divisor = divisor;
+    if (locked && timing.mode !== 'locked') vsyncs = 0;
+    if (!locked && timing.mode !== 'free') acc = 0;
+    timing.mode = locked ? 'locked' : 'free';
+  }
+
   function loop(now) {
-    acc += Math.min(now - last, 250);
+    const delta = now - last;
     last = now;
+    updateTiming(delta);
+
     let steps = 0;
-    while (acc >= FRAME_MS && steps < 10) {
-      tick();
-      acc -= FRAME_MS;
-      steps++;
+    if (timing.mode === 'locked') {
+      // Count refreshes elapsed (more than one if the browser dropped some).
+      vsyncs += Math.min(Math.max(1, Math.round(delta / timing.refreshMs)), 10 * timing.divisor);
+      while (vsyncs >= timing.divisor) {
+        tick();
+        vsyncs -= timing.divisor;
+        steps++;
+      }
+    } else {
+      acc += Math.min(delta, 250);
+      while (acc >= FRAME_MS && steps < 10) {
+        tick();
+        acc -= FRAME_MS;
+        steps++;
+      }
     }
-    render();
+    // Only redraw when the game advanced; refreshes in between (e.g. at
+    // 120 Hz) would show the same picture anyway.
+    if (steps > 0 || needsRender) {
+      render();
+      needsRender = false;
+    }
     requestAnimationFrame(loop);
   }
+
+  window.Tetris.timing = timing; // for debugging
 
   if (document.fonts && document.fonts.load) document.fonts.load('8px "Press Start 2P"');
   requestAnimationFrame(loop);
